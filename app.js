@@ -48,8 +48,9 @@ class Component extends DCLogic {
     this.STORE = 'habit-tracker-v1';
     const saved = this.load();
     this.history = saved && saved.history ? saved.history : {};
-    let savedTasks = saved && Array.isArray(saved.tasks) ? saved.tasks : null;
+    let savedTasks = saved && Array.isArray(saved.tasks) ? saved.tasks.map((t) => this.migrateTask(t)) : null;
     if (saved && savedTasks && saved.date !== this.key(this.today)) {
+      try { localStorage.setItem(this.STORE + '-prev', localStorage.getItem(this.STORE)); } catch (e) {}
       const past = this.todayData(savedTasks);
       if (past.has && saved.date) this.history[saved.date] = past;
       savedTasks = savedTasks.map((t) => this.resetTask(t));
@@ -61,19 +62,27 @@ class Component extends DCLogic {
       tab: startTab, theme: (saved && saved.theme) || 'dark', period: 'day',
       tasks: savedTasks || this.defaultTasks().map((t) => this.resetTask(t)),
       ringReady: startTab !== 'stats', shownPct: startTab === 'stats' ? 0 : null, confettiOn: false,
-      editing: false, undo: null, logId: null, logKind: 'task', logMode: 'add', logVal: '',
+      editing: false, undo: null, logId: null, logKind: 'task', logMode: 'add', logVal: '', logTarget: null,
       longs: saved && Array.isArray(saved.longs) ? saved.longs : [], longSheet: false, lform: this.freshLong(),
       sheet: false, toast: false, sheetCat: 'sport', sheetMode: 'presets', form: this.freshForm(),
+      lastBackup: (saved && saved.lastBackup) || null, bkMsg: '', bkErr: false, imp: null,
       viewY: this.today.getFullYear(), viewM: this.today.getMonth(), selT: this.today.getTime()
     };
   }
 
   resetTask(t) { const c = Object.assign({}, t); if (c.kind === 'count') c.value = 0; else c.done = false; return c; }
-  load() { try { const raw = localStorage.getItem(this.STORE); return raw ? JSON.parse(raw) : null; } catch (e) { return null; } }
+  load() {
+    let raw = null;
+    try { raw = localStorage.getItem(this.STORE); } catch (e) { return null; }
+    if (!raw) return null;
+    try { const o = JSON.parse(raw); if (o && typeof o === 'object') return o; } catch (e) {}
+    try { if (!localStorage.getItem(this.STORE + '-broken')) localStorage.setItem(this.STORE + '-broken', raw); } catch (e) {}
+    return null;
+  }
   save() {
     try {
       const s = this.state;
-      localStorage.setItem(this.STORE, JSON.stringify({ v: 1, date: this.key(this.today), tasks: s.tasks, longs: s.longs, theme: s.theme, history: this.history }));
+      localStorage.setItem(this.STORE, JSON.stringify({ v: 1, date: this.key(this.today), tasks: s.tasks, longs: s.longs, theme: s.theme, history: this.history, lastBackup: s.lastBackup }));
     } catch (e) {}
     const bg = this.state.theme === 'light' ? '#F4F4FA' : '#0C0D1A';
     document.documentElement.style.background = bg;
@@ -81,8 +90,10 @@ class Component extends DCLogic {
   }
   componentDidMount() {
     this.save();
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persisted().then((ok) => { if (!ok) navigator.storage.persist(); }); } catch (e) {}
     this.onVis = () => { if (document.visibilityState === 'visible') { const n = new Date(); if (this.key(n) !== this.key(this.today)) location.reload(); } };
     document.addEventListener('visibilitychange', this.onVis);
+    this.dayTimer = setInterval(() => { const n = new Date(); if (this.key(n) !== this.key(this.today)) location.reload(); }, 60000);
     try {
       this.mq = window.matchMedia('(prefers-reduced-motion: reduce)');
       this.reduce = this.mq.matches;
@@ -116,7 +127,7 @@ class Component extends DCLogic {
   defaultTasks() {
     return [
       { id: 'squat', title: 'Присідання', cat: 'sport', icon: 'dumbbell', kind: 'count', target: 30, step: 5, unit: 'разів', value: 15 },
-      { id: 'run', title: 'Ранкова пробіжка', cat: 'sport', icon: 'activity', kind: 'check', done: true, note: '3 км' },
+      { id: 'run', title: 'Ранкова пробіжка', cat: 'sport', icon: 'activity', kind: 'count', target: 3, step: 1, unit: 'км', value: 3 },
       { id: 'mail', title: 'Розібрати пошту', cat: 'work', icon: 'mail', kind: 'check', done: true, note: '15 хв' },
       { id: 'report', title: 'Звіт по проєкту', cat: 'work', icon: 'file', kind: 'check', done: false, note: 'До 18:00' },
       { id: 'lecture', title: 'Лекція з алгоритмів', cat: 'study', icon: 'book', kind: 'check', done: true, note: '9:00' },
@@ -147,7 +158,7 @@ class Component extends DCLogic {
   saveLong(e) {
     if (e && e.preventDefault) e.preventDefault();
     const f = this.state.lform, title = (f.title || '').trim(), total = parseInt(f.total, 10);
-    if (!title || !(total > 0)) return;
+    if (!title || !(total > 0) || this.longFormVM(false).invalid) return;
     const g = { id: 'L' + (++this.cid) + '-' + Date.now(), title, icon: 'target', total, value: 0, unit: (f.unit || '').trim() || 'разів', start: this.today.getTime(), end: this.longEnd(f).getTime() };
     this.setState({ longs: this.state.longs.concat([g]), longSheet: false, lform: this.freshLong() });
   }
@@ -173,12 +184,12 @@ class Component extends DCLogic {
     const good = f >= 1 || (left > 0 && ahead);
     return {
       title: g.title, icon: this.I[g.icon] || this.I.target, pct: Math.round(f * 100), expPct: Math.min(100, Math.round((expected / g.total) * 100)),
-      progress: g.value + ' з ' + g.total + ' ' + g.unit,
+      progress: g.value + ' з ' + g.total + ' ' + g.unit + (g.value > g.total ? ' · +' + (g.value - g.total) : ''),
       endText: 'До ' + this.dateText(new Date(g.end)) + ' · ще ' + left + ' ' + this.pl(left, 'день', 'дні', 'днів'),
       pace, status, stBg: good ? 'var(--upBg)' : 'var(--dangerSoft)', stFg: good ? 'var(--up)' : 'var(--danger)',
       aria: g.title + ': ' + g.value + ' з ' + g.total + ' ' + g.unit + ', ' + Math.round(f * 100) + '%. ' + status,
       editing: this.state.editing, canLog: !this.state.editing,
-      openLog: () => this.setState({ logId: g.id, logKind: 'long', logMode: 'add', logVal: '', toast: false }),
+      openLog: () => this.setState({ logId: g.id, logKind: 'long', logMode: 'add', logVal: '', logTarget: null, toast: false }),
       logLabel: 'Записати прогрес: ' + g.title, removeLabel: 'Прибрати ціль: ' + g.title, remove: () => this.removeLong(g.id)
     };
   }
@@ -188,9 +199,12 @@ class Component extends DCLogic {
     return [
       c('pullups', 'Підтягування', 'sport', 'dumbbell', 50, 5, 'разів'),
       c('pushups', 'Віджимання', 'sport', 'dumbbell', 20, 5, 'разів'),
+      c('squat', 'Присідання', 'sport', 'dumbbell', 30, 5, 'разів'),
+      c('abs', 'Прес', 'sport', 'dumbbell', 30, 5, 'разів'),
       c('plank', 'Планка', 'sport', 'timer', 3, 1, 'хвилин'),
+      c('run', 'Біг', 'sport', 'activity', 3, 1, 'км'),
       c('steps', 'Кроки', 'sport', 'activity', 8000, 1000, 'кроків'),
-      k('stretch', 'Розтяжка', 'sport', 'leaf', '10 хв'),
+      c('stretch', 'Розтяжка', 'sport', 'leaf', 10, 1, 'хвилин'),
       k('plan', 'План на завтра', 'work', 'list', '10 хв'),
       c('focus', 'Фокус-сесії', 'work', 'target', 4, 1, 'сесій'),
       k('replies', 'Відповісти на повідомлення', 'work', 'mail', '15 хв'),
@@ -202,26 +216,49 @@ class Component extends DCLogic {
       k('sleep', 'Сон до 23:00', 'health', 'moon', 'Ввечері'),
       c('fruit', 'Фрукти й овочі', 'health', 'leaf', 3, 1, 'порцій'),
       k('nosugar', 'День без солодкого', 'health', 'ban', 'Весь день'),
-      k('walk', 'Прогулянка', 'health', 'pin', '30 хв')
+      c('walk', 'Прогулянка', 'health', 'pin', 30, 5, 'хвилин')
     ];
   }
-  freshForm() { return { title: '', kind: 'check', target: 10, unit: '' }; }
+  freshForm() { return { title: '', kind: 'check', target: 10, unit: '', icon: null, presetId: null, note: '' }; }
+  migrateTask(t) {
+    const toCount = { run: [3, 1, 'км'], stretch: [10, 1, 'хвилин'], walk: [30, 5, 'хвилин'] }[t.id];
+    if (!toCount || t.kind !== 'check') return t;
+    return Object.assign({}, t, { kind: 'count', target: toCount[0], step: toCount[1], unit: toCount[2], value: t.done ? toCount[0] : 0, done: undefined, note: undefined });
+  }
+  choosePreset(id) {
+    const pr = this.presetList().find((x) => x.id === id);
+    if (!pr || this.state.tasks.some((t) => t.id === id)) return;
+    this.setState({ sheetMode: 'custom', form: { title: pr.title, kind: pr.kind, target: pr.kind === 'count' ? pr.target : 10, unit: pr.kind === 'count' ? pr.unit : '', icon: pr.icon, presetId: pr.id, note: pr.note || '' } });
+  }
   setForm(patch) { this.setState({ form: Object.assign({}, this.state.form, patch) }); }
   tStep(t) { return t < 10 ? 1 : t < 50 ? 5 : t < 200 ? 10 : t < 1000 ? 50 : 500; }
   bumpTarget(dir) {
-    const t = this.state.form.target;
+    const t = parseInt(this.state.form.target, 10) || 0;
     const n = dir > 0 ? t + this.tStep(t) : t - this.tStep(t - 1);
-    this.setForm({ target: Math.max(2, Math.min(10000, n)) });
+    this.setForm({ target: Math.max(1, Math.min(99999, n)) });
   }
-  logResult(t, mode, n) { const cap = t.target != null ? t.target : t.total; return Math.max(0, Math.min(cap, mode === 'set' ? n : t.value + n)); }
+  logResult(t, mode, n) { return Math.max(0, Math.min(99999, mode === 'set' ? n : t.value + n)); }
+  digits(ev, max) { const el = ev && ev.target; const c = String(el ? el.value : '').replace(/[^0-9]/g, '').slice(0, max); if (el && el.value !== c) el.value = c; return c; }
+  goalStep(target) { return target <= 20 ? 1 : target <= 100 ? 5 : Math.max(5, Math.round(target / 20)); }
+  bumpLogTarget(dir) {
+    const s = this.state, isL = s.logKind === 'long', t = (isL ? s.longs : s.tasks).find((x) => x.id === s.logId);
+    if (!t) return;
+    const cur = s.logTarget != null ? s.logTarget : (isL ? t.total : t.target);
+    const n = dir > 0 ? cur + this.tStep(cur) : cur - this.tStep(cur - 1);
+    this.setState({ logTarget: Math.max(1, Math.min(isL ? 999999 : 99999, n)) });
+  }
   saveLog(e) {
     if (e && e.preventDefault) e.preventDefault();
     const s = this.state, isL = s.logKind === 'long', t = (isL ? s.longs : s.tasks).find((x) => x.id === s.logId), n = parseInt(s.logVal, 10);
-    if (!t || isNaN(n) || (s.logMode === 'add' && n <= 0)) return;
-    const v = this.logResult(t, s.logMode, n);
-    if (isL) { this.setState({ logId: null, logVal: '', longs: s.longs.map((g) => (g.id === t.id ? Object.assign({}, g, { value: v }) : g)) }); return; }
-    this.setState({ logId: null, logVal: '' });
-    this.updateTask(t.id, (x) => { x.value = v; return x; });
+    if (!t) return;
+    const tgtChanged = s.logTarget != null && s.logTarget !== (isL ? t.total : t.target);
+    if (isNaN(n) && !tgtChanged) return;
+    if (!isNaN(n) && s.logMode === 'add' && n <= 0 && !tgtChanged) return;
+    const v = isNaN(n) || (s.logMode === 'add' && n <= 0) ? t.value : this.logResult(t, s.logMode, n);
+    const tgt = s.logTarget != null ? s.logTarget : (isL ? t.total : t.target);
+    if (isL) { this.setState({ logId: null, logVal: '', logTarget: null, longs: s.longs.map((g) => (g.id === t.id ? Object.assign({}, g, { value: v, total: tgt }) : g)) }); return; }
+    this.setState({ logId: null, logVal: '', logTarget: null });
+    this.updateTask(t.id, (x) => { x.value = v; if (x.target !== tgt) { x.target = tgt; x.step = this.goalStep(tgt); } return x; });
   }
   logVM() {
     const s = this.state, isL = s.logKind === 'long';
@@ -229,9 +266,11 @@ class Component extends DCLogic {
     if (!t) return null;
     const add = s.logMode === 'add', n = parseInt(s.logVal, 10), has = !isNaN(n);
     const res = has ? this.logResult(t, s.logMode, n) : t.value;
-    const raw = has ? (add ? t.value + n : n) : t.value;
     const st = isL ? Math.max(1, Math.round(t.total / 100)) : (t.step || 1);
-    t = isL ? Object.assign({}, t, { target: t.total }) : t;
+    const origTarget = isL ? t.total : t.target;
+    const tgt = s.logTarget != null ? s.logTarget : origTarget;
+    t = Object.assign({}, t, { target: tgt });
+    const tgtChanged = tgt !== origTarget;
     const q = add ? [st, st * 2, st * 4] : [Math.round(t.target / 4), Math.round(t.target / 2), t.target];
     return {
       title: t.title, icon: this.I[t.icon] || this.I.target, tint: isL ? 'var(--accentSoft)' : 'var(--' + t.cat + 'Bg)', color: isL ? 'var(--accentText)' : 'var(--' + t.cat + ')', unit: t.unit,
@@ -240,10 +279,13 @@ class Component extends DCLogic {
       modeX: add ? '0%' : '100%',
       modes: [['add', 'Додати зроблене'], ['set', 'Вказати всього']].map((m) => ({ label: m[1], cls: s.logMode === m[0] ? 'on' : '', pressed: s.logMode === m[0] ? 'true' : 'false', pick: () => this.setState({ logMode: m[0], logVal: '' }) })),
       fieldLabel: add ? 'Скільки ви зробили зараз' : (isL ? 'Скільки всього зроблено за весь час' : 'Скільки всього зроблено сьогодні'),
-      val: s.logVal, setVal: (ev) => this.setState({ logVal: String(ev && ev.target ? ev.target.value : '').replace(/[^0-9]/g, '').slice(0, 5) }),
+      val: s.logVal, setVal: (ev) => this.setState({ logVal: this.digits(ev, 5) }),
       quick: q.filter((x, i, a) => x > 0 && a.indexOf(x) === i).map((x) => ({ label: (add ? '+' : '') + x, pick: () => this.setState({ logVal: String(x) }) })),
-      preview: 'Буде ' + res + ' з ' + t.target + ' ' + t.unit, previewPct: Math.round((res / t.target) * 100), over: has && raw > t.target,
-      invalid: !has || (add && n <= 0)
+      preview: 'Буде ' + res + ' з ' + tgt + ' ' + t.unit, previewPct: Math.min(100, Math.round((res / tgt) * 100)), over: res > tgt,
+      overText: 'Це на ' + (res - tgt) + ' більше за мету. Ціль виконана, а все зроблене збережеться.',
+      target: tgt, targetLabel: isL ? 'Загальна мета, ' + t.unit : 'Мета на день, ' + t.unit,
+      tInc: () => this.bumpLogTarget(1), tDec: () => this.bumpLogTarget(-1), tDecDis: tgt <= 1,
+      invalid: (!has || (add && n <= 0)) && !tgtChanged
     };
   }
   longKpis() {
@@ -260,17 +302,18 @@ class Component extends DCLogic {
   }
   longFormVM(dark) {
     const f = this.state.lform, total = parseInt(f.total, 10), end = this.longEnd(f);
+    const badDate = f.period === 'custom' && !(/^\d{4}-\d{2}-\d{2}$/.test(f.date) && (() => { const a = f.date.split('-').map(Number); return new Date(a[0], a[1] - 1, a[2]).getTime() > this.today.getTime(); })());
     const days = Math.max(1, Math.round((end.getTime() - this.today.getTime()) / 86400000)), unit = (f.unit || '').trim() || 'разів';
     const per = total > 0 ? (days >= 28 ? '≈' + this.fmtNum(total / (days / 7)) + ' ' + unit + ' на тиждень, щоб встигнути' : '≈' + this.fmtNum(total / days) + ' ' + unit + ' на день, щоб встигнути') : 'Вкажіть кількість, і я порахую темп';
     const clean = (v) => String(v && v.target ? v.target.value : '');
     return {
       title: f.title, total: f.total, unit: f.unit, date: f.period === 'custom' ? f.date : this.iso(end), minDate: this.iso(this.shift(this.today, 1)), scheme: dark ? 'dark' : 'light',
       setTitle: (e) => this.setLong({ title: clean(e) }), setUnit: (e) => this.setLong({ unit: clean(e) }),
-      setTotal: (e) => this.setLong({ total: clean(e).replace(/[^0-9]/g, '').slice(0, 6) }),
+      setTotal: (e) => this.setLong({ total: this.digits(e, 6) }),
       setDate: (e) => this.setLong({ date: clean(e), period: 'custom' }),
       periods: [['m1', '1 міс.'], ['m3', '3 міс.'], ['m6', '6 міс.'], ['year', '1 рік']].map((x) => { const on = f.period === x[0]; return { label: x[1], pressed: on ? 'true' : 'false', bg: on ? 'var(--accentSoft)' : 'var(--surface2)', fg: on ? 'var(--accentText)' : 'var(--text)', ring: on ? 'var(--accent)' : 'transparent', pick: () => this.setLong({ period: x[0], date: '' }) }; }),
-      preview: 'До ' + this.dateText(end) + ' · ' + days + ' ' + this.pl(days, 'день', 'дні', 'днів'), previewPace: per,
-      invalid: !(f.title || '').trim() || !(total > 0)
+      preview: badDate ? 'Оберіть дату, пізнішу за сьогодні' : 'До ' + this.dateText(end) + ' · ' + days + ' ' + this.pl(days, 'день', 'дні', 'днів'), previewPace: badDate ? 'Або оберіть готовий термін вище' : per,
+      invalid: !(f.title || '').trim() || !(total > 0) || badDate
     };
   }
   removeTask(id) {
@@ -293,12 +336,13 @@ class Component extends DCLogic {
   openSheet(cat) { this.setState({ sheet: true, toast: false, sheetCat: cat || this.state.sheetCat, sheetMode: 'presets', form: this.freshForm() }); }
   addCustom(e) {
     if (e && e.preventDefault) e.preventDefault();
-    const f = this.state.form, title = (f.title || '').trim();
-    if (!title) return;
-    const cat = this.state.sheetCat, id = 'c' + (++this.cid) + '-' + Date.now();
+    const f = this.state.form, title = (f.title || '').trim(), target = parseInt(f.target, 10);
+    if (!title || (f.kind === 'count' && !(target > 0))) return;
+    const cat = this.state.sheetCat, free = f.presetId && !this.state.tasks.some((x) => x.id === f.presetId);
+    const id = free ? f.presetId : 'c' + (++this.cid) + '-' + Date.now(), icon = f.icon || this.CAT_ICON[cat];
     const t = f.kind === 'count'
-      ? { id, title, cat, icon: this.CAT_ICON[cat], kind: 'count', target: f.target, step: f.target <= 10 ? 1 : f.target <= 50 ? 5 : Math.round(f.target / 10), unit: (f.unit || '').trim() || 'разів', value: 0 }
-      : { id, title, cat, icon: this.CAT_ICON[cat], kind: 'check', done: false, note: 'Своя ціль' };
+      ? { id, title, cat, icon, kind: 'count', target, step: this.goalStep(target), unit: (f.unit || '').trim() || 'разів', value: 0 }
+      : { id, title, cat, icon, kind: 'check', done: false, note: f.note || 'Своя ціль' };
     this.setState({ tasks: this.state.tasks.concat([t]), sheet: false, toast: false, form: this.freshForm() });
   }
 
@@ -444,7 +488,7 @@ class Component extends DCLogic {
     this.setState(patch);
   }
   toggle(id) { this.updateTask(id, (t) => { t.done = !t.done; return t; }); }
-  step(id, dir) { this.updateTask(id, (t) => { t.value = Math.max(0, Math.min(t.target, t.value + dir * t.step)); return t; }); }
+  step(id, dir) { this.updateTask(id, (t) => { t.value = Math.max(0, Math.min(99999, t.value + dir * (t.step || 1))); return t; }); }
   addPreset(id) {
     if (this.state.tasks.some((t) => t.id === id)) return;
     const pr = this.presetList().find((x) => x.id === id);
@@ -526,22 +570,142 @@ class Component extends DCLogic {
     const pr = this.prog(t), done = pr >= 1, pct = Math.round(pr * 100), isCount = t.kind === 'count', ed = this.state.editing;
     return {
       editing: ed, showCheck: !isCount && !ed, showCount: isCount && !ed, canLog: isCount && !ed, noLog: !(isCount && !ed),
-      openLog: () => this.setState({ logId: t.id, logKind: 'task', logMode: 'add', logVal: '', toast: false }), logLabel: 'Записати кількість: ' + t.title + ', зараз ' + (t.value || 0) + ' з ' + t.target,
+      openLog: () => this.setState({ logId: t.id, logKind: 'task', logMode: 'add', logVal: '', logTarget: null, toast: false }), logLabel: 'Записати кількість: ' + t.title + ', зараз ' + (t.value || 0) + ' з ' + t.target,
       removeLabel: 'Прибрати ціль: ' + t.title, remove: () => this.removeTask(t.id),
       title: t.title, icon: this.I[t.icon], tint: 'var(--' + t.cat + 'Bg)', color: 'var(--' + t.cat + ')',
       isCount, isCheck: !isCount, done, notDone: !done, pct,
-      meta: isCount ? (t.value + ' з ' + t.target + ' ' + t.unit + ' · ' + pct + '%') : t.note,
+      meta: isCount ? (t.value + ' з ' + t.target + ' ' + t.unit + ' · ' + (t.value > t.target ? '+' + (t.value - t.target) + ' понад мету' : pct + '%')) : t.note,
       titleColor: (!isCount && done) ? 'var(--text2)' : 'var(--text)',
       deco: (!isCount && done) ? 'line-through' : 'none',
       pressed: done ? 'true' : 'false',
       checkLabel: (done ? 'Зняти позначку: ' : 'Позначити виконаним: ') + t.title,
-      decDisabled: isCount ? t.value <= 0 : true, incDisabled: done,
+      decDisabled: isCount ? t.value <= 0 : true, incDisabled: false,
       decLabel: 'Відняти ' + (t.step || 1) + ': ' + t.title, incLabel: 'Додати ' + (t.step || 1) + ': ' + t.title,
       incBg: done ? 'var(--accent)' : 'var(--accentSoft)', incColor: done ? 'var(--onAccent)' : 'var(--accentText)',
       toggle: () => this.toggle(t.id), inc: () => this.step(t.id, 1), dec: () => this.step(t.id, -1)
     };
   }
 
+  fromKey(k) { const a = String(k).split('-').map(Number); return new Date(a[0], a[1], a[2]); }
+  backupData() {
+    const s = this.state;
+    return { app: 'habit-tracker', v: 1, exported: new Date().toISOString(), date: this.key(this.today), tasks: s.tasks, longs: s.longs, theme: s.theme, history: this.history };
+  }
+  exportBackup() {
+    const json = JSON.stringify(this.backupData());
+    const name = 'habit-backup-' + this.iso(this.today) + '.json';
+    const done = () => this.setState({ lastBackup: this.key(this.today), bkMsg: 'Копію збережено у файл ' + name + '. Тримайте його в Файлах, на Google Диску чи в Telegram.', bkErr: false });
+    const fail = () => this.setState({ bkMsg: 'Не вдалося зберегти файл. Спробуйте ще раз.', bkErr: true });
+    try {
+      const blob = new Blob([json], { type: 'application/json' });
+      const nav = typeof navigator !== 'undefined' ? navigator : {};
+      const ios = /iPad|iPhone|iPod/.test(nav.userAgent || '') || (nav.platform === 'MacIntel' && nav.maxTouchPoints > 1);
+      if (ios && typeof File !== 'undefined' && nav.canShare && nav.share) {
+        const file = new File([blob], name, { type: 'application/json' });
+        if (nav.canShare({ files: [file] })) {
+          nav.share({ files: [file], title: 'Резервна копія трекера' }).then(done).catch((e) => { if (!e || e.name !== 'AbortError') fail(); });
+          return;
+        }
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = name; a.rel = 'noopener';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      done();
+    } catch (e) { fail(); }
+  }
+  importFile(e) {
+    const inp = e && e.target, f = inp && inp.files && inp.files[0];
+    if (!f) return;
+    const reset = () => { try { inp.value = ''; } catch (x) {} };
+    if (f.size > 5000000) { reset(); this.setState({ bkMsg: 'Файл завеликий для резервної копії трекера.', bkErr: true }); return; }
+    const rd = new FileReader();
+    rd.onload = () => {
+      reset();
+      const r = this.parseBackup(String(rd.result || ''));
+      if (!r) { this.setState({ bkMsg: 'Цей файл не схожий на резервну копію трекера. Дані не змінено.', bkErr: true }); return; }
+      this.setState({ imp: r, bkMsg: '', bkErr: false, toast: false });
+    };
+    rd.onerror = () => { reset(); this.setState({ bkMsg: 'Не вдалося прочитати файл. Дані не змінено.', bkErr: true }); };
+    rd.readAsText(f);
+  }
+  parseBackup(text) {
+    let o;
+    try { o = JSON.parse(text); } catch (e) { return null; }
+    if (!o || typeof o !== 'object' || !Array.isArray(o.tasks)) return null;
+    const fin = (v) => typeof v === 'number' && isFinite(v);
+    const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
+    const okKey = (k) => /^\d{4}-\d{1,2}-\d{1,2}$/.test(k);
+    const tasks = [];
+    o.tasks.slice(0, 300).forEach((t, i) => {
+      if (!t || typeof t !== 'object') return;
+      const title = str(t.title, 80).trim();
+      if (!title) return;
+      const cat = this.ORDER.indexOf(t.cat) >= 0 ? t.cat : 'health';
+      const icon = typeof t.icon === 'string' && this.I[t.icon] ? t.icon : this.CAT_ICON[cat];
+      const id = str(t.id, 60) || 'r' + i + '-' + Date.now();
+      if (t.kind === 'count') {
+        const target = fin(t.target) && t.target > 0 ? Math.min(99999, Math.round(t.target)) : 1;
+        const step = fin(t.step) && t.step > 0 ? Math.round(t.step) : this.goalStep(target);
+        const value = fin(t.value) && t.value > 0 ? Math.min(99999, Math.round(t.value)) : 0;
+        tasks.push({ id, title, cat, icon, kind: 'count', target, step, unit: str(t.unit, 20) || 'разів', value });
+      } else {
+        tasks.push({ id, title, cat, icon, kind: 'check', done: t.done === true, note: str(t.note, 40) });
+      }
+    });
+    const longs = [];
+    (Array.isArray(o.longs) ? o.longs : []).slice(0, 100).forEach((g, i) => {
+      if (!g || typeof g !== 'object') return;
+      const title = str(g.title, 80).trim();
+      if (!title || !fin(g.total) || g.total <= 0) return;
+      longs.push({ id: str(g.id, 60) || 'R' + i + '-' + Date.now(), title, icon: typeof g.icon === 'string' && this.I[g.icon] ? g.icon : 'target', total: Math.round(g.total), value: fin(g.value) && g.value > 0 ? Math.round(g.value) : 0, unit: str(g.unit, 20) || 'разів', start: fin(g.start) ? g.start : this.today.getTime(), end: fin(g.end) ? g.end : this.today.getTime() });
+    });
+    const history = {};
+    const h = o.history && typeof o.history === 'object' ? o.history : {};
+    Object.keys(h).slice(0, 5000).forEach((k) => {
+      const d = h[k];
+      if (!okKey(k) || !d || typeof d !== 'object' || !fin(d.frac)) return;
+      const cats = {};
+      if (d.cats && typeof d.cats === 'object') this.ORDER.forEach((c) => { if (fin(d.cats[c])) cats[c] = Math.max(0, Math.min(1, d.cats[c])); });
+      history[k] = { has: d.has !== false, frac: Math.max(0, Math.min(1, d.frac)), done: fin(d.done) ? Math.max(0, Math.round(d.done)) : 0, total: fin(d.total) ? Math.max(0, Math.round(d.total)) : 0, cats };
+    });
+    if (!tasks.length && !longs.length && !Object.keys(history).length) return null;
+    const date = typeof o.date === 'string' && okKey(o.date) ? o.date : null;
+    return { tasks, longs, history, date, theme: o.theme === 'light' ? 'light' : o.theme === 'dark' ? 'dark' : null };
+  }
+  confirmImport() {
+    const r = this.state.imp;
+    if (!r) return;
+    try { if (this.STORE && typeof localStorage !== 'undefined') localStorage.setItem(this.STORE + '-before-import', localStorage.getItem(this.STORE) || ''); } catch (e) {}
+    let tasks = r.tasks.map((t) => this.migrateTask(t));
+    const history = Object.assign({}, this.history, r.history);
+    if (r.date && r.date !== this.key(this.today)) {
+      const past = this.todayData(tasks);
+      if (past.has && !history[r.date]) history[r.date] = past;
+      tasks = tasks.map((t) => (t.kind === 'count' ? Object.assign({}, t, { value: 0 }) : Object.assign({}, t, { done: false })));
+    }
+    this.history = history;
+    const patch = { tasks, longs: r.longs, imp: null, bkMsg: 'Прогрес відновлено з копії.', bkErr: false, editing: false, undo: null };
+    if (r.theme) patch.theme = r.theme;
+    this.setState(patch);
+  }
+  backupVM() {
+    const s = this.state, k = s.lastBackup;
+    let last = 'Копію ще не зберігали', lastColor = 'var(--text3)';
+    if (k) {
+      const d = this.fromKey(k), days = Math.round((this.today.getTime() - d.getTime()) / 86400000);
+      last = 'Остання копія: ' + (days <= 0 ? 'сьогодні' : days === 1 ? 'вчора' : d.getDate() + ' ' + this.MG[d.getMonth()]);
+      lastColor = days > 7 ? 'var(--accentText)' : 'var(--up)';
+    }
+    return { last, lastColor, hasMsg: !!s.bkMsg, msg: s.bkMsg, msgColor: s.bkErr ? 'var(--danger)' : 'var(--text2)' };
+  }
+  impVM() {
+    const r = this.state.imp;
+    if (!r) return { tasks: 0, longs: 0, days: 0, text: '' };
+    const when = r.date ? ' від ' + this.fromKey(r.date).getDate() + ' ' + this.MG[this.fromKey(r.date).getMonth()] : '';
+    return { tasks: r.tasks.length, longs: r.longs.length, days: Object.keys(r.history).length, text: 'Щоденні цілі й цілі на термін з копії' + when + ' замінять поточні. Історію днів буде обʼєднано, тож жоден день не загубиться.' };
+  }
   renderVals() {
     const s = this.state, I = this.I, tasks = s.tasks, td = this.todayData(tasks);
     const todayT = this.today.getTime();
@@ -559,11 +723,12 @@ class Component extends DCLogic {
       };
     });
     const rem = td.total - td.done;
+    const started = tasks.filter((t) => t.kind === 'count' && t.value > 0 && t.value < t.target).length;
     const sumPct = this.pint(td.frac);
     const sum = {
       pct: sumPct, off: (this.C_SUM * (1 - td.frac)).toFixed(2), op: td.frac > 0 ? 1 : 0,
       title: td.done + ' з ' + td.total + ' ' + this.ofTasks(td.total),
-      line: td.frac >= 1 ? 'День закрито. Так тримати!' : 'Ще ' + rem + ' ' + this.pl(rem, 'задача', 'задачі', 'задач') + ' до повного дня',
+      line: td.frac >= 1 ? 'День закрито. Так тримати!' : 'Ще ' + rem + ' ' + this.pl(rem, 'задача', 'задачі', 'задач') + ' до повного дня' + (started ? ', ' + started + ' вже ' + this.pl(started, 'почата', 'почато', 'почато') : ''),
       aria: 'Виконано ' + sumPct + '%, ' + td.done + ' з ' + td.total + ' ' + this.ofTasks(td.total) + '. Відкрити статистику'
     };
 
@@ -673,7 +838,7 @@ class Component extends DCLogic {
 
     const presets = this.presetList().filter((pr) => pr.cat === s.sheetCat).map((pr) => {
       const added = tasks.some((t) => t.id === pr.id);
-      return { title: pr.title, meta: pr.meta, icon: I[pr.icon], tint: 'var(--' + pr.cat + 'Bg)', color: 'var(--' + pr.cat + ')', added, stateText: added ? 'Додано' : 'Додати', stateColor: added ? 'var(--text3)' : 'var(--accentText)', add: () => this.addPreset(pr.id) };
+      return { title: pr.title, meta: pr.meta, icon: I[pr.icon], tint: 'var(--' + pr.cat + 'Bg)', color: 'var(--' + pr.cat + ')', added, stateText: added ? 'Додано' : 'Обрати', stateColor: added ? 'var(--text3)' : 'var(--accentText)', add: () => this.choosePreset(pr.id) };
     });
 
     return {
@@ -693,22 +858,25 @@ class Component extends DCLogic {
       editLabel: s.editing ? 'Готово' : 'Прибрати цілі', editPressed: s.editing ? 'true' : 'false',
       editIcon: s.editing ? 'M20 6L9 17l-5-5' : 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
       editBg: s.editing ? 'var(--accent)' : 'var(--surface)', editFg: s.editing ? 'var(--onAccent)' : 'var(--text)',
-      logOpen: !!this.logVM(), log: this.logVM() || {}, closeLog: () => this.setState({ logId: null, logVal: '' }), saveLog: (e) => this.saveLog(e),
+      logOpen: !!this.logVM(), log: this.logVM() || {}, closeLog: () => this.setState({ logId: null, logVal: '', logTarget: null }), saveLog: (e) => this.saveLog(e),
+      bk: this.backupVM(), imp: this.impVM(), impOpen: !!s.imp, exportBackup: () => this.exportBackup(), importFile: (e) => this.importFile(e), confirmImport: () => this.confirmImport(), cancelImport: () => this.setState({ imp: null }),
       undoOn: !!s.undo, undoText: s.undo ? '«' + s.undo.item.title + '» прибрано' : '', undoRemove: () => this.undoRemove(),
       openSheet: () => this.openSheet(), closeSheet: () => this.setState({ sheet: false }), sheet: s.sheet, presets,
       chips: this.ORDER.map((c) => { const on = s.sheetCat === c; return { name: this.CATS[c], pressed: on ? 'true' : 'false', bg: on ? 'var(--' + c + 'Bg)' : 'var(--surface2)', fg: on ? 'var(--text)' : 'var(--text2)', ring: on ? 'var(--' + c + ')' : 'transparent', pick: () => this.setState({ sheetCat: c }) }; }),
-      modes: [['presets', 'Готові цілі'], ['custom', 'Своя ціль']].map((x) => ({ label: x[1], cls: s.sheetMode === x[0] ? 'on' : '', pressed: s.sheetMode === x[0] ? 'true' : 'false', pick: () => this.setState({ sheetMode: x[0] }) })),
+      modes: [['presets', 'Готові цілі'], ['custom', 'Своя ціль']].map((x) => ({ label: x[1], cls: s.sheetMode === x[0] ? 'on' : '', pressed: s.sheetMode === x[0] ? 'true' : 'false', pick: () => this.setState(x[0] === 'custom' ? { sheetMode: 'custom', form: this.freshForm() } : { sheetMode: 'presets' }) })),
       modeX: s.sheetMode === 'custom' ? '100%' : '0%', modePresets: s.sheetMode === 'presets', modeCustom: s.sheetMode === 'custom',
       kinds: [['check', 'Разово', 'Одна галочка'], ['count', 'Кількість', 'Наприклад, 20 разів']].map((x) => { const on = s.form.kind === x[0]; return { label: x[1], hint: x[2], pressed: on ? 'true' : 'false', bg: on ? 'var(--accentSoft)' : 'var(--surface2)', ring: on ? 'var(--accent)' : 'transparent', fg: on ? 'var(--accentText)' : 'var(--text)', pick: () => this.setForm({ kind: x[0] }) }; }),
       form: {
-        title: s.form.title, unit: s.form.unit, target: s.form.target, isCount: s.form.kind === 'count',
-        invalid: !(s.form.title || '').trim(), decDis: s.form.target <= 2,
+        title: s.form.title, unit: s.form.unit, target: s.form.target, targetText: String(s.form.target), isCount: s.form.kind === 'count',
+        invalid: !(s.form.title || '').trim() || (s.form.kind === 'count' && !(parseInt(s.form.target, 10) > 0)), decDis: !(parseInt(s.form.target, 10) > 1),
         submitLabel: 'Додати в «' + this.CATS[s.sheetCat] + '»',
         inc: () => this.bumpTarget(1), dec: () => this.bumpTarget(-1)
       },
       setTitle: (e) => this.setForm({ title: e && e.target ? e.target.value : '' }),
       setUnit: (e) => this.setForm({ unit: e && e.target ? e.target.value : '' }),
+      setTarget: (e) => { const c = this.digits(e, 5); this.setForm({ target: c === '' ? '' : parseInt(c, 10) }); },
       submitCustom: (e) => this.addCustom(e),
+      selectAll: (e) => { const el = e && e.target; if (el && el.select) setTimeout(() => { try { el.select(); } catch (x) {} }, 0); },
       toast: s.toast, toastText: td.done + ' з ' + td.total + ' ' + this.ofTasks(td.total) + ' виконано',
       periodCaption, segs, segX: 'calc(' + segIdx + ' * 100%)', statsHas: pd.has, statsEmpty: !pd.has,
       big, cats, perfect, perfectText, showNote: !perfect && noteText !== '', noteText, st,
